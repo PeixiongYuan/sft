@@ -190,7 +190,11 @@ pub fn ssh_sftp_subsystem_command(connection: &Connection) -> Command {
         .arg("ClearAllForwardings=yes");
     append_mux_options(&mut command, connection);
     append_auth_options(&mut command, connection);
-    command.arg("-s").arg("--").arg(&connection.host).arg("sftp");
+    command
+        .arg("-s")
+        .arg("--")
+        .arg(&connection.host)
+        .arg("sftp");
     command
 }
 
@@ -847,5 +851,4 @@ mod tests {
         );
         assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
     }
-
 }

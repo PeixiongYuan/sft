@@ -122,8 +122,7 @@ struct Job {
 /// Builds the command that opens a session channel. Blocking, because
 /// bringing up the ssh master shells out. Injectable so tests can drive a
 /// local `sftp-server` instead of a host.
-type OpenCommand =
-    Arc<dyn Fn(&Connection) -> Result<std::process::Command, String> + Send + Sync>;
+type OpenCommand = Arc<dyn Fn(&Connection) -> Result<std::process::Command, String> + Send + Sync>;
 
 fn ssh_subsystem_command() -> OpenCommand {
     Arc::new(|connection: &Connection| {
@@ -501,9 +500,7 @@ mod tests {
             assert!(entries[1].modified.is_some());
         }
 
-        harness
-            .run(Op::CreateDir(format!("{root}/fresh")))
-            .unwrap();
+        harness.run(Op::CreateDir(format!("{root}/fresh"))).unwrap();
         harness
             .run(Op::Rename(
                 format!("{root}/report.txt"),

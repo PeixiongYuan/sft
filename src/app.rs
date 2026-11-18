@@ -460,7 +460,11 @@ impl FileSession {
     fn selection_snapshot(&self, pane: Pane) -> PaneSelection {
         let (state, entries, filter) = match pane {
             Pane::Local => (&self.local_state, &self.local_entries, &self.local_filter),
-            Pane::Remote => (&self.remote_state, &self.remote_entries, &self.remote_filter),
+            Pane::Remote => (
+                &self.remote_state,
+                &self.remote_entries,
+                &self.remote_filter,
+            ),
         };
         let index = state.selected().unwrap_or(0);
         let name = if index == 0 {

@@ -225,24 +225,28 @@ async fn attempt_transfer(
     });
 
     let result = async {
-        let options = SftpOptions::new().tokio_compat_file_write_limit(
-            WRITE_PIPELINE_LIMIT.try_into().expect("nonzero limit"),
-        );
+        let options = SftpOptions::new()
+            .tokio_compat_file_write_limit(WRITE_PIPELINE_LIMIT.try_into().expect("nonzero limit"));
         let sftp = tokio::time::timeout(
             remote::SFTP_HANDSHAKE_TIMEOUT,
             Sftp::new(stdin, stdout, options),
         )
         .await
         .map_err(|_| TransferError::retryable(remote::handshake_timeout_message()))?
-            .map_err(|err| {
-                TransferError::retryable(format!("failed to start sftp session: {err}"))
-            })?;
+        .map_err(|err| TransferError::retryable(format!("failed to start sftp session: {err}")))?;
         let sftp = Arc::new(sftp);
 
         let transferred = match state {
             JobState::Upload(upload_state) => {
-                attempt_upload(&sftp, local_path, remote_path, names, upload_state, reporter)
-                    .await
+                attempt_upload(
+                    &sftp,
+                    local_path,
+                    remote_path,
+                    names,
+                    upload_state,
+                    reporter,
+                )
+                .await
             }
             JobState::Download(download_state) => {
                 attempt_download(
@@ -341,8 +345,7 @@ impl<F: FnMut(TransferUpdate)> Reporter<F> {
     fn tick(&mut self, force: bool) {
         let value = self.counter.load(Ordering::Relaxed);
         self.max_seen = self.max_seen.max(value);
-        if !force
-            && (self.last_value == Some(value) || self.last_at.elapsed() < PROGRESS_INTERVAL)
+        if !force && (self.last_value == Some(value) || self.last_at.elapsed() < PROGRESS_INTERVAL)
         {
             return;
         }
@@ -468,14 +471,20 @@ async fn attempt_upload(
                 .await
                 .map_err(|err| err.context(format_args!("upload {}", file.src.display())))?;
         }
-        if let Some(meta) = std::fs::metadata(&file.src).ok().and_then(local_meta_to_sftp) {
+        if let Some(meta) = std::fs::metadata(&file.src)
+            .ok()
+            .and_then(local_meta_to_sftp)
+        {
             let _ = fs.set_metadata(&file.dst, meta).await;
         }
         done[idx] = true;
     }
     // Preserve directory attributes last (children first) like `put -p` does.
     for dir in plan.dirs.iter().rev() {
-        if let Some(meta) = std::fs::metadata(&dir.src).ok().and_then(local_meta_to_sftp) {
+        if let Some(meta) = std::fs::metadata(&dir.src)
+            .ok()
+            .and_then(local_meta_to_sftp)
+        {
             let _ = fs.set_metadata(&dir.dst, meta).await;
         }
     }
@@ -484,11 +493,7 @@ async fn attempt_upload(
     Ok(())
 }
 
-async fn remote_resume_offset(
-    fs: &mut Fs,
-    dst: &str,
-    size: u64,
-) -> Result<u64, TransferError> {
+async fn remote_resume_offset(fs: &mut Fs, dst: &str, size: u64) -> Result<u64, TransferError> {
     match fs.metadata(dst).await {
         Ok(meta) if meta.file_type().is_some_and(|kind| kind.is_file()) => {
             let len = meta.len().unwrap_or(0);
@@ -513,8 +518,9 @@ fn scan_local(
     plan: &mut UploadPlan,
     depth: u32,
 ) -> Result<(), TransferError> {
-    let meta = std::fs::metadata(&src)
-        .map_err(|err| TransferError::fatal(format!("could not inspect {}: {err}", src.display())))?;
+    let meta = std::fs::metadata(&src).map_err(|err| {
+        TransferError::fatal(format!("could not inspect {}: {err}", src.display()))
+    })?;
     if meta.is_file() {
         plan.total = plan.total.saturating_add(meta.len());
         plan.files.push(LocalFileJob {
@@ -543,8 +549,9 @@ fn scan_local(
         TransferError::fatal(format!("could not read directory {}: {err}", src.display()))
     })?;
     for entry in entries {
-        let entry = entry
-            .map_err(|err| TransferError::fatal(format!("could not read directory entry: {err}")))?;
+        let entry = entry.map_err(|err| {
+            TransferError::fatal(format!("could not read directory entry: {err}"))
+        })?;
         let name = entry.file_name().to_string_lossy().into_owned();
         scan_local(
             entry.path(),
@@ -629,7 +636,10 @@ fn local_meta_to_sftp(meta: std::fs::Metadata) -> Option<MetaData> {
             mode,
         )));
     }
-    let modified = meta.modified().ok().and_then(|time| UnixTimeStamp::new(time).ok())?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| UnixTimeStamp::new(time).ok())?;
     let accessed = meta
         .accessed()
         .ok()
@@ -652,9 +662,7 @@ struct RemoteAttrs {
 impl RemoteAttrs {
     fn from_meta(meta: &MetaData) -> Self {
         Self {
-            mode: meta
-                .permissions()
-                .map(|perm| perm.as_raw().bits() & 0o7777),
+            mode: meta.permissions().map(|perm| perm.as_raw().bits() & 0o7777),
             modified: meta.modified().map(UnixTimeStamp::as_system_time),
         }
     }
@@ -846,9 +854,7 @@ async fn scan_remote(
             sftp_error(err).context(format_args!("could not open directory {dir_src}"))
         })?;
         let mut read_dir = std::pin::pin!(dir.read_dir());
-        while let Some(entry) =
-            std::future::poll_fn(|cx| read_dir.as_mut().poll_next(cx)).await
-        {
+        while let Some(entry) = std::future::poll_fn(|cx| read_dir.as_mut().poll_next(cx)).await {
             let entry = entry.map_err(|err| {
                 sftp_error(err).context(format_args!("could not list directory {dir_src}"))
             })?;
