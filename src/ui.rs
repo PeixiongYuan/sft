@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -32,16 +32,154 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
+/// Below this width, side-by-side file panes leave too little room for names.
+const MIN_SIDE_BY_SIDE_WIDTH: u16 = 80;
+/// Stacking panes needs enough rows to keep both of them useful.
+const MIN_STACKED_HEIGHT: u16 = 18;
+/// Rows the host details panel needs to show everything, borders included.
+const HOST_DETAILS_HEIGHT: u16 = 17;
+/// File names get at least this many columns before the modified column is dropped.
+const MIN_FILE_NAME_WIDTH: usize = 14;
+
+const HOST_HINTS: &[(&str, &str)] = &[
+    ("Enter", "password/open"),
+    ("n", "new"),
+    ("e", "edit"),
+    ("p", "set password"),
+    ("d", "delete"),
+    ("r", "reload"),
+    ("q", "quit"),
+];
+
+/// File-screen key hints, one row each in the side-by-side layout.
+const FILE_HINT_ROWS: [&[(&str, &str)]; 2] = [
+    &[
+        ("Enter", "open/copy"),
+        ("Tab", "switch"),
+        ("Space/m", "select"),
+        ("a/^A", "all"),
+        (".", "hidden"),
+        ("s", "sort"),
+        ("r", "refresh"),
+    ],
+    &[
+        ("g", "goto"),
+        ("f", "find"),
+        ("n", "mkdir"),
+        ("e", "rename"),
+        ("x", "delete"),
+        ("b", "mark"),
+        ("B/o", "paths"),
+        ("t", "jobs"),
+        ("p", "password"),
+        ("q", "back/quit"),
+    ],
+];
+
+/// The same hints for the stacked layout, most useful first: rows that do not
+/// fit are dropped.
+const STACKED_FILE_HINTS: &[(&str, &str)] = &[
+    ("Enter", "open/copy"),
+    ("Tab", "switch"),
+    ("Space/m", "select"),
+    ("a/^A", "all"),
+    ("g", "goto"),
+    ("f", "find"),
+    ("x", "delete"),
+    ("t", "jobs"),
+    ("q", "back/quit"),
+    ("r", "refresh"),
+    ("s", "sort"),
+    (".", "hidden"),
+    ("n", "mkdir"),
+    ("e", "rename"),
+    ("b", "mark"),
+    ("B/o", "paths"),
+    ("p", "password"),
+];
+
+/// Whether to stack panes vertically. Terminal cells are about twice as tall
+/// as they are wide, so a window with `2 * rows > cols` is taller than wide on
+/// screen; narrow windows stack too, as long as they have the rows for it.
+fn is_portrait(area: Rect) -> bool {
+    area.height >= MIN_STACKED_HEIGHT
+        && (area.width < MIN_SIDE_BY_SIDE_WIDTH
+            || u32::from(area.height) * 2 > u32::from(area.width))
+}
+
+/// How many key-hint rows the stacked layout spends; taller windows afford more.
+fn stacked_hint_rows(height: u16) -> usize {
+    usize::from(height / 8).clamp(1, 4)
+}
+
+struct HostsLayout {
+    header: Rect,
+    list: Rect,
+    details: Rect,
+    footer: Rect,
+}
+
+fn hosts_layout(area: Rect, footer_height: u16, portrait: bool) -> HostsLayout {
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(footer_height),
+    ])
+    .areas(area);
+    let [list, details] = if portrait {
+        let details_height = HOST_DETAILS_HEIGHT.min(body.height / 2);
+        Layout::vertical([Constraint::Min(3), Constraint::Length(details_height)]).areas(body)
+    } else {
+        Layout::horizontal([Constraint::Min(48), Constraint::Length(34)]).areas(body)
+    };
+    HostsLayout {
+        header,
+        list,
+        details,
+        footer,
+    }
+}
+
+struct FilesLayout {
+    header: Rect,
+    local: Rect,
+    remote: Rect,
+    footer: Rect,
+}
+
+fn files_layout(area: Rect, footer_height: u16, portrait: bool) -> FilesLayout {
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(footer_height),
+    ])
+    .areas(area);
+    let halves = [Constraint::Percentage(50), Constraint::Percentage(50)];
+    let [local, remote] = if portrait {
+        Layout::vertical(halves).areas(body)
+    } else {
+        Layout::horizontal(halves).areas(body)
+    };
+    FilesLayout {
+        header,
+        local,
+        remote,
+        footer,
+    }
+}
+
 fn render_hosts(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(3),
-        ])
-        .split(area);
+    let portrait = is_portrait(area);
+    let hints = if portrait {
+        let mut lines = hint_lines(HOST_HINTS, usize::from(area.width));
+        lines.truncate(stacked_hint_rows(area.height));
+        lines
+    } else {
+        hint_lines(HOST_HINTS, usize::MAX)
+    };
+    let footer_height = if portrait { hints.len() as u16 + 1 } else { 3 };
+    let layout = hosts_layout(area, footer_height, portrait);
 
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -50,24 +188,32 @@ fn render_hosts(frame: &mut Frame, app: &mut App) {
             Span::styled("  config ", label_style()),
             Span::styled(app.ssh_config.path.display().to_string(), dim_style()),
         ])),
-        rows[0],
+        layout.header,
     );
 
     let hosts = app.ssh_config.hosts().to_vec();
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(48), Constraint::Length(34)])
-        .split(rows[1]);
     let availability = app.availability.clone();
-    render_host_list(frame, body[0], &hosts, &availability, &mut app.host_state);
+    render_host_list(
+        frame,
+        layout.list,
+        &hosts,
+        &availability,
+        &mut app.host_state,
+    );
     let selected = app
         .host_state
         .selected()
         .and_then(|idx| hosts.get(idx))
         .cloned();
     let stats = app.selected_host_stats();
-    render_host_sidebar(frame, body[1], selected.as_ref(), &stats, &availability);
-    render_host_footer(frame, app, rows[2]);
+    render_host_sidebar(
+        frame,
+        layout.details,
+        selected.as_ref(),
+        &stats,
+        &availability,
+    );
+    render_host_footer(frame, app, hints, layout.footer);
 
     if app.screen == Screen::DeleteHost {
         render_delete_confirm(frame, app, area);
@@ -190,29 +336,12 @@ fn render_host_sidebar(
     );
 }
 
-fn render_host_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let lines = vec![
-        Line::from(vec![
-            key("Enter"),
-            Span::raw(" password/open  "),
-            key("n"),
-            Span::raw(" new  "),
-            key("e"),
-            Span::raw(" edit  "),
-            key("p"),
-            Span::raw(" set password  "),
-            key("d"),
-            Span::raw(" delete  "),
-            key("r"),
-            Span::raw(" reload  "),
-            key("q"),
-            Span::raw(" quit"),
-        ]),
-        Line::from(Span::styled(
-            app.message.clone().unwrap_or_default(),
-            message_style(),
-        )),
-    ];
+fn render_host_footer(frame: &mut Frame, app: &App, hints: Vec<Line<'static>>, area: Rect) {
+    let mut lines = hints;
+    lines.push(Line::from(Span::styled(
+        app.message.clone().unwrap_or_default(),
+        message_style(),
+    )));
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -229,12 +358,11 @@ fn render_password(frame: &mut Frame, app: &mut App) {
     }
 
     let area = frame.area();
-    let rect = centered_rect(area, 62, 8);
-    frame.render_widget(Clear, rect);
-
     let Some(prompt) = app.password_prompt.as_ref() else {
         return;
     };
+    let width = modal_width(area, 62);
+    let inner = usize::from(width.saturating_sub(2));
     let masked = "•".repeat(prompt.input.chars().count());
     let action = if prompt.open_after_save {
         "open"
@@ -247,7 +375,7 @@ fn render_password(frame: &mut Frame, app: &mut App) {
         "clear"
     };
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(""),
         Line::from(vec![
             Span::raw("Host  "),
@@ -258,20 +386,23 @@ fn render_password(frame: &mut Frame, app: &mut App) {
             Span::styled(masked, accent_style()),
         ]),
         Line::from(""),
-        Line::from(Span::styled(
-            "Stored only for this sft process. Leave blank to use key/agent.",
-            dim_style(),
-        )),
-        Line::from(vec![
-            key("Enter"),
-            Span::raw(format!(" {action}  ")),
-            key("Esc"),
-            Span::raw(" cancel  "),
-            key("empty Enter"),
-            Span::raw(format!(" {empty_action}")),
-        ]),
     ];
+    lines.extend(wrap_text(
+        "Stored only for this sft process. Leave blank to use key/agent.",
+        dim_style(),
+        inner,
+    ));
+    lines.extend(hint_lines(
+        &[
+            ("Enter", action),
+            ("Esc", "cancel"),
+            ("empty Enter", empty_action),
+        ],
+        inner,
+    ));
 
+    let rect = centered_rect(area, width, lines.len() as u16 + 2);
+    frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).block(modal_block(" Password ")), rect);
 }
 
@@ -282,9 +413,8 @@ fn render_path_prompt(frame: &mut Frame, app: &mut App) {
     let Some(prompt) = app.path_prompt.as_ref() else {
         return;
     };
-    let completion_count = prompt.completions.len().min(6) as u16;
-    let rect = centered_rect(area, 74, 8 + completion_count);
-    frame.render_widget(Clear, rect);
+    let width = modal_width(area, 74);
+    let value_width = usize::from(width.saturating_sub(13));
 
     let pane = prompt.pane.label();
     let value = if prompt.input.is_empty() {
@@ -307,17 +437,11 @@ fn render_path_prompt(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::raw("Current  "),
-            Span::styled(
-                truncate(&prompt.current, rect.width.saturating_sub(13) as usize),
-                dim_style(),
-            ),
+            Span::styled(truncate(&prompt.current, value_width), dim_style()),
         ]),
         Line::from(vec![
             Span::raw("Path     "),
-            Span::styled(
-                truncate_start(value, rect.width.saturating_sub(13) as usize),
-                accent_style(),
-            ),
+            Span::styled(truncate_start(value, value_width), accent_style()),
         ]),
     ];
 
@@ -350,26 +474,24 @@ fn render_path_prompt(frame: &mut Frame, app: &mut App) {
             lines.push(Line::from(vec![
                 Span::raw("       "),
                 Span::styled(format!("{marker} "), style),
-                Span::styled(
-                    truncate(candidate, rect.width.saturating_sub(13) as usize),
-                    style,
-                ),
+                Span::styled(truncate(candidate, value_width), style),
             ]));
         }
     }
 
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        key("Tab"),
-        Span::raw(" complete  "),
-        key("Up/Down"),
-        Span::raw(" select  "),
-        key("Enter"),
-        Span::raw(" jump  "),
-        key("Esc"),
-        Span::raw(" cancel"),
-    ]));
+    lines.extend(hint_lines(
+        &[
+            ("Tab", "complete"),
+            ("Up/Down", "select"),
+            ("Enter", "jump"),
+            ("Esc", "cancel"),
+        ],
+        usize::from(width.saturating_sub(2)),
+    ));
 
+    let rect = centered_rect(area, width, lines.len() as u16 + 2);
+    frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).block(modal_block(" Go To ")), rect);
 }
 
@@ -401,7 +523,10 @@ fn render_search_prompt(frame: &mut Frame, app: &mut App) {
         ]),
         Line::from(vec![
             Span::raw("Find    "),
-            Span::styled(prompt.input.clone(), accent_style()),
+            Span::styled(
+                truncate_start(&prompt.input, usize::from(rect.width.saturating_sub(10))),
+                accent_style(),
+            ),
         ]),
         Line::from(""),
         Line::from(vec![
@@ -504,7 +629,10 @@ fn render_name_prompt(frame: &mut Frame, app: &mut App) {
     }
     lines.push(Line::from(vec![
         Span::raw(format!("{label:<9}")),
-        Span::styled(prompt.input.clone(), accent_style()),
+        Span::styled(
+            truncate_start(&prompt.input, usize::from(rect.width.saturating_sub(12))),
+            accent_style(),
+        ),
     ]));
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
@@ -586,17 +714,13 @@ fn render_transfer_jobs(frame: &mut Frame, app: &mut App) {
         rect.width.saturating_sub(4),
         1,
     );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            key("j/k"),
-            Span::raw(" move  "),
-            key("c"),
-            Span::raw(" clear finished  "),
-            key("t/Esc"),
-            Span::raw(" close"),
-        ])),
-        help,
-    );
+    // The help row is a single line: shorten a label before dropping hints.
+    let help_hints = |clear| [("j/k", "move"), ("c", clear), ("t/Esc", "close")];
+    let mut help_line = hint_lines(&help_hints("clear finished"), usize::MAX);
+    if help_line.iter().map(Line::width).sum::<usize>() > usize::from(help.width) {
+        help_line = hint_lines(&help_hints("clear"), usize::MAX);
+    }
+    frame.render_widget(Paragraph::new(help_line), help);
 }
 
 fn render_form(frame: &mut Frame, app: &mut App) {
@@ -687,41 +811,34 @@ fn render_files(frame: &mut Frame, app: &mut App) {
         return;
     };
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(3),
-        ])
-        .split(area);
+    let portrait = is_portrait(area);
+    let hints = if portrait {
+        let mut lines = hint_lines(STACKED_FILE_HINTS, usize::from(area.width));
+        lines.truncate(stacked_hint_rows(area.height));
+        lines
+    } else {
+        FILE_HINT_ROWS
+            .iter()
+            .flat_map(|row| hint_lines(row, usize::MAX))
+            .collect()
+    };
+    let layout = files_layout(area, hints.len() as u16 + 1, portrait);
 
-    render_file_header(frame, file, rows[0]);
-
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(rows[1]);
+    render_file_header(frame, file, layout.header);
 
     let local_entries = browser::filter_entries(&file.local_entries, &file.local_filter);
     let remote_entries = browser::filter_entries(&file.remote_entries, &file.remote_filter);
-    let local_title = if file.local_filter.is_empty() {
-        format!(
-            " Local  {}  {} items ",
-            file.local_path.display(),
-            local_entries.len()
-        )
-    } else {
-        format!(
-            " Local  {}  filter:{}  {} items ",
-            file.local_path.display(),
-            file.local_filter,
-            local_entries.len()
-        )
-    };
+    let local_title = pane_title(
+        "Local",
+        "",
+        &file.local_path.display().to_string(),
+        &file.local_filter,
+        local_entries.len(),
+        usize::from(layout.local.width.saturating_sub(4)),
+    );
     render_pane(
         frame,
-        panes[0],
+        layout.local,
         &local_title,
         &local_entries,
         &file.local_selected,
@@ -731,25 +848,17 @@ fn render_files(frame: &mut Frame, app: &mut App) {
         &mut file.local_state,
     );
 
-    let remote_title = if file.remote_filter.is_empty() {
-        format!(
-            " Remote  {}:{}  {} items ",
-            file.connection.host,
-            file.remote_path,
-            remote_entries.len()
-        )
-    } else {
-        format!(
-            " Remote  {}:{}  filter:{}  {} items ",
-            file.connection.host,
-            file.remote_path,
-            file.remote_filter,
-            remote_entries.len()
-        )
-    };
+    let remote_title = pane_title(
+        "Remote",
+        &format!("{}:", file.connection.host),
+        &file.remote_path,
+        &file.remote_filter,
+        remote_entries.len(),
+        usize::from(layout.remote.width.saturating_sub(4)),
+    );
     render_pane(
         frame,
-        panes[1],
+        layout.remote,
         &remote_title,
         &remote_entries,
         &file.remote_selected,
@@ -759,7 +868,7 @@ fn render_files(frame: &mut Frame, app: &mut App) {
         &mut file.remote_state,
     );
 
-    render_file_footer(frame, app.message.as_deref(), file, rows[2]);
+    render_file_footer(frame, app.message.as_deref(), file, hints, layout.footer);
 
     if let Some(plan) = file.confirm.as_ref() {
         render_copy_confirm(frame, file, plan, area);
@@ -859,7 +968,9 @@ fn file_items<'a>(
     }
 
     let size_width = 10;
-    let date_width = 7;
+    // Narrow panes drop the modified column so names stay readable.
+    let show_modified = width >= size_width + 7 + 5 + MIN_FILE_NAME_WIDTH;
+    let date_width = if show_modified { 7 } else { 0 };
     let name_width = width.saturating_sub(size_width + date_width + 5);
 
     for entry in entries {
@@ -879,11 +990,6 @@ fn file_items<'a>(
             .size
             .map(browser::format_size)
             .unwrap_or_else(|| String::from(""));
-        let modified = entry
-            .modified
-            .map(browser::format_relative_time)
-            .unwrap_or_else(|| String::from(""));
-
         let name_style = if entry.is_dir {
             accent_strong_style()
         } else if selected.contains(&entry.name) {
@@ -892,7 +998,7 @@ fn file_items<'a>(
             text_style()
         };
 
-        items.push(ListItem::new(Line::from(vec![
+        let mut spans = vec![
             Span::styled(
                 format!(" {mark} "),
                 if selected.contains(&entry.name) {
@@ -904,58 +1010,32 @@ fn file_items<'a>(
             Span::styled(name, name_style),
             Span::raw(" ".repeat(name_padding)),
             Span::styled(format!("{size:>9} "), dim_style()),
-            Span::styled(format!("{modified:>6} "), dim_style()),
-        ])));
+        ];
+        if show_modified {
+            let modified = entry
+                .modified
+                .map(browser::format_relative_time)
+                .unwrap_or_default();
+            spans.push(Span::styled(format!("{modified:>6} "), dim_style()));
+        }
+        items.push(ListItem::new(Line::from(spans)));
     }
 
     items
 }
 
-fn render_file_footer(frame: &mut Frame, message: Option<&str>, file: &FileSession, area: Rect) {
+fn render_file_footer(
+    frame: &mut Frame,
+    message: Option<&str>,
+    file: &FileSession,
+    hints: Vec<Line<'static>>,
+    area: Rect,
+) {
     let selected = match file.active {
         Pane::Local => file.local_selected.len(),
         Pane::Remote => file.remote_selected.len(),
     };
-    let mut lines = vec![
-        Line::from(vec![
-            key("Enter"),
-            Span::raw(" open/copy  "),
-            key("Tab"),
-            Span::raw(" switch  "),
-            key("Space/m"),
-            Span::raw(" select  "),
-            key("a/^A"),
-            Span::raw(" all  "),
-            key("."),
-            Span::raw(" hidden  "),
-            key("s"),
-            Span::raw(" sort  "),
-            key("r"),
-            Span::raw(" refresh  "),
-        ]),
-        Line::from(vec![
-            key("g"),
-            Span::raw(" goto  "),
-            key("f"),
-            Span::raw(" find  "),
-            key("n"),
-            Span::raw(" mkdir  "),
-            key("e"),
-            Span::raw(" rename  "),
-            key("x"),
-            Span::raw(" delete  "),
-            key("b"),
-            Span::raw(" mark  "),
-            key("B/o"),
-            Span::raw(" paths  "),
-            key("t"),
-            Span::raw(" jobs  "),
-            key("p"),
-            Span::raw(" password  "),
-            key("q"),
-            Span::raw(" back/quit"),
-        ]),
-    ];
+    let mut lines = hints;
 
     let selected_label = format!("{} selected", selected);
     let status = message.unwrap_or(if selected > 0 { "selection active" } else { "" });
@@ -974,9 +1054,15 @@ fn render_copy_confirm(frame: &mut Frame, file: &FileSession, plan: &CopyPlan, a
         Pane::Local => "upload to remote",
         Pane::Remote => "download to local",
     };
+    let width = modal_width(area, 62);
+    let inner = usize::from(width.saturating_sub(2));
     let destination = match plan.source {
-        Pane::Local => format!("{}:{}", file.connection.host, file.remote_path),
-        Pane::Remote => file.local_path.display().to_string(),
+        Pane::Local => {
+            let host = format!("{}:", file.connection.host);
+            let room = inner.saturating_sub(host.width());
+            format!("{host}{}", truncate_start(&file.remote_path, room))
+        }
+        Pane::Remote => truncate_start(&file.local_path.display().to_string(), inner),
     };
 
     let mut lines = Vec::new();
@@ -986,24 +1072,14 @@ fn render_copy_confirm(frame: &mut Frame, file: &FileSession, plan: &CopyPlan, a
     )));
     lines.push(Line::from(Span::styled(destination, dim_style())));
     lines.push(Line::from(""));
-    for name in plan.names.iter().take(6) {
-        lines.push(Line::from(format!("  {name}")));
-    }
-    if plan.names.len() > 6 {
-        lines.push(Line::from(format!(
-            "  ... and {} more",
-            plan.names.len() - 6
-        )));
-    }
+    lines.extend(name_list_lines(&plan.names, inner));
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        key("y/Enter"),
-        Span::raw(" copy  "),
-        key("n/Esc"),
-        Span::raw(" cancel"),
-    ]));
+    lines.extend(hint_lines(
+        &[("y/Enter", "copy"), ("n/Esc", "cancel")],
+        inner,
+    ));
 
-    let rect = centered_rect(area, 62, (lines.len() + 2) as u16);
+    let rect = centered_rect(area, width, (lines.len() + 2) as u16);
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).block(modal_block(" Confirm ")), rect);
 }
@@ -1013,36 +1089,30 @@ fn render_file_delete_confirm(frame: &mut Frame, plan: &DeletePlan, area: Rect) 
         Pane::Local => "local",
         Pane::Remote => "remote",
     };
+    let width = modal_width(area, 62);
+    let inner = usize::from(width.saturating_sub(2));
+
     let mut lines = Vec::new();
     lines.push(Line::from(Span::styled(
         format!("Delete {} {target} item(s)", plan.names.len()),
         danger_style().add_modifier(Modifier::BOLD),
     )));
     if plan.has_dirs {
-        lines.push(Line::from(Span::styled(
+        lines.extend(wrap_text(
             "Includes directories; delete is recursive.",
             warning_style(),
-        )));
+            inner,
+        ));
     }
     lines.push(Line::from(""));
-    for name in plan.names.iter().take(6) {
-        lines.push(Line::from(format!("  {name}")));
-    }
-    if plan.names.len() > 6 {
-        lines.push(Line::from(format!(
-            "  ... and {} more",
-            plan.names.len() - 6
-        )));
-    }
+    lines.extend(name_list_lines(&plan.names, inner));
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        key("y/Enter"),
-        Span::raw(" delete  "),
-        key("n/Esc"),
-        Span::raw(" cancel"),
-    ]));
+    lines.extend(hint_lines(
+        &[("y/Enter", "delete"), ("n/Esc", "cancel")],
+        inner,
+    ));
 
-    let rect = centered_rect(area, 62, (lines.len() + 2) as u16);
+    let rect = centered_rect(area, width, (lines.len() + 2) as u16);
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).block(modal_block(" Delete ")), rect);
 }
@@ -1054,7 +1124,10 @@ fn render_transfer(frame: &mut Frame, label: &str, job: Option<&TransferJob>, ar
         Line::from(""),
         Line::from(vec![
             Span::raw("  "),
-            Span::styled(label.to_string(), accent_style()),
+            Span::styled(
+                truncate(label, rect.width.saturating_sub(6) as usize),
+                accent_style(),
+            ),
         ]),
     ];
     if let Some(job) = job {
@@ -1347,6 +1420,103 @@ fn now_epoch() -> i64 {
         .as_secs() as i64
 }
 
+/// Lays `items` out left to right, starting a new line whenever the next one
+/// would run past `width`. An item wider than `width` gets a line to itself.
+fn flow_lines(
+    items: impl IntoIterator<Item = Vec<Span<'static>>>,
+    separator: &'static str,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut current_width = 0;
+    for item in items {
+        let item_width: usize = item.iter().map(Span::width).sum();
+        if !current.is_empty() {
+            if current_width + separator.width() + item_width > width {
+                lines.push(Line::from(std::mem::take(&mut current)));
+                current_width = 0;
+            } else {
+                current.push(Span::raw(separator));
+                current_width += separator.width();
+            }
+        }
+        current.extend(item);
+        current_width += item_width;
+    }
+    if !current.is_empty() {
+        lines.push(Line::from(current));
+    }
+    lines
+}
+
+/// Key hints such as `Enter open  Esc cancel`, wrapped between hints to `width`.
+fn hint_lines(hints: &[(&str, &str)], width: usize) -> Vec<Line<'static>> {
+    flow_lines(
+        hints.iter().map(|(key, label)| {
+            vec![
+                Span::styled(key.to_string(), accent_strong_style()),
+                Span::raw(format!(" {label}")),
+            ]
+        }),
+        "  ",
+        width,
+    )
+}
+
+/// Plain text wrapped between words to `width`.
+fn wrap_text(text: &str, style: Style, width: usize) -> Vec<Line<'static>> {
+    flow_lines(
+        text.split_whitespace()
+            .map(|word| vec![Span::styled(word.to_string(), style)]),
+        " ",
+        width,
+    )
+}
+
+/// The names a confirm dialog lists, at most six, each cut to `width`.
+fn name_list_lines(names: &[String], width: usize) -> Vec<Line<'static>> {
+    let name_width = width.saturating_sub(2);
+    let mut lines = names
+        .iter()
+        .take(6)
+        .map(|name| Line::from(format!("  {}", truncate(name, name_width))))
+        .collect::<Vec<_>>();
+    if names.len() > 6 {
+        lines.push(Line::from(format!("  ... and {} more", names.len() - 6)));
+    }
+    lines
+}
+
+/// A pane title such as ` Local  /srv/data  12 items `. When it does not fit
+/// in `max_width`, the start of the path gives way first, keeping the
+/// directory name and the item count in view.
+fn pane_title(
+    label: &str,
+    path_prefix: &str,
+    path: &str,
+    filter: &str,
+    count: usize,
+    max_width: usize,
+) -> String {
+    let head = format!(" {label}  {path_prefix}");
+    let tail = if filter.is_empty() {
+        format!("  {count} items ")
+    } else {
+        format!("  filter:{filter}  {count} items ")
+    };
+    let room = max_width.saturating_sub(head.width() + tail.width());
+    truncate(
+        &format!("{head}{}{tail}", truncate_start(path, room)),
+        max_width,
+    )
+}
+
+/// The width a modal gets: `preferred`, or less on a narrow screen.
+fn modal_width(area: Rect, preferred: u16) -> u16 {
+    preferred.min(area.width.saturating_sub(4))
+}
+
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width.saturating_sub(4));
     let height = height.min(area.height.saturating_sub(4));
@@ -1484,4 +1654,229 @@ fn truncate_start(value: &str, max_width: usize) -> String {
 
     let tail = chars.into_iter().collect::<String>();
     format!("...{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::widgets::ListState;
+
+    use super::*;
+    use crate::app::PasswordPrompt;
+    use crate::browser::SortMode;
+    use crate::remote::Connection;
+
+    fn test_app(dir: &Path) -> App {
+        let config = dir.join("config");
+        std::fs::write(
+            &config,
+            "Host alpha\n  HostName 10.0.0.1\n  User me\n\nHost beta\n  HostName beta.example.com\n",
+        )
+        .unwrap();
+        App::new(config, None, dir.to_path_buf(), None, false).unwrap()
+    }
+
+    fn open_files(app: &mut App) {
+        let entry = |name: &str, is_dir: bool| Entry {
+            name: name.to_string(),
+            is_dir,
+            is_link: false,
+            size: (!is_dir).then_some(2048),
+            modified: None,
+        };
+        let mut local_state = ListState::default();
+        local_state.select(Some(0));
+        let mut remote_state = ListState::default();
+        remote_state.select(Some(0));
+        app.file = Some(FileSession {
+            connection: Connection {
+                host: "alpha".to_string(),
+                config_path: None,
+                password: None,
+            },
+            local_path: PathBuf::from("/Users/me/projects/sft"),
+            remote_path: "/home/me/backups/2026/december/nightly".to_string(),
+            remote_home: "/home/me".to_string(),
+            local_entries: vec![entry("src", true), entry("Cargo.toml", false)],
+            remote_entries: vec![entry("logs", true), entry("report.csv", false)],
+            local_state,
+            remote_state,
+            local_selected: HashSet::new(),
+            remote_selected: HashSet::new(),
+            active: Pane::Local,
+            show_hidden: false,
+            sort: SortMode::Name,
+            local_filter: String::new(),
+            remote_filter: String::new(),
+            local_error: None,
+            remote_error: None,
+            remote_loading: false,
+            remote_restore_selection: None,
+            confirm: None,
+            delete_confirm: None,
+            transferring: None,
+        });
+        app.screen = Screen::Files;
+    }
+
+    fn draw(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// The row and column where `needle` first shows up on screen.
+    fn find(screen: &[String], needle: &str) -> Option<(usize, usize)> {
+        screen.iter().enumerate().find_map(|(row, line)| {
+            line.find(needle)
+                .map(|byte| (row, line[..byte].chars().count()))
+        })
+    }
+
+    fn text(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn portrait_means_taller_than_wide_or_too_narrow_for_two_panes() {
+        let size = |width, height| Rect::new(0, 0, width, height);
+        assert!(!is_portrait(size(80, 24)), "classic terminal");
+        assert!(!is_portrait(size(200, 50)), "wide desktop window");
+        assert!(!is_portrait(size(100, 50)), "square on screen");
+        assert!(is_portrait(size(45, 40)), "phone held upright");
+        assert!(is_portrait(size(120, 70)), "rotated monitor");
+        assert!(is_portrait(size(70, 24)), "narrow split");
+        assert!(!is_portrait(size(60, 15)), "too short to stack");
+    }
+
+    #[test]
+    fn hints_wrap_between_whole_hints() {
+        let hints = [("Enter", "open"), ("Tab", "switch"), ("q", "quit")];
+        assert_eq!(
+            text(&hint_lines(&hints, 80)),
+            ["Enter open  Tab switch  q quit"]
+        );
+        assert_eq!(
+            text(&hint_lines(&hints, 22)),
+            ["Enter open  Tab switch", "q quit"]
+        );
+        assert_eq!(
+            text(&hint_lines(&hints, 4)),
+            ["Enter open", "Tab switch", "q quit"]
+        );
+    }
+
+    #[test]
+    fn text_wraps_between_words() {
+        assert_eq!(
+            text(&wrap_text("Leave blank to use key/agent.", dim_style(), 18)),
+            ["Leave blank to use", "key/agent."]
+        );
+    }
+
+    #[test]
+    fn pane_title_gives_up_the_start_of_the_path_first() {
+        assert_eq!(
+            pane_title("Local", "", "/srv/data", "", 3, 40),
+            " Local  /srv/data  3 items "
+        );
+        assert_eq!(
+            pane_title("Remote", "box:", "/home/me/projects/sft/target", "", 12, 36),
+            " Remote  box:...ft/target  12 items "
+        );
+        assert_eq!(
+            pane_title("Local", "", "/srv/data/archive", "log", 5, 40),
+            " Local  ...archive  filter:log  5 items "
+        );
+    }
+
+    #[test]
+    fn portrait_stacks_file_panes_at_full_width() {
+        let layout = files_layout(Rect::new(0, 0, 44, 40), 5, true);
+        assert_eq!(layout.local.width, 44);
+        assert_eq!(layout.remote.width, 44);
+        assert_eq!(layout.remote.y, layout.local.bottom());
+
+        let wide = files_layout(Rect::new(0, 0, 120, 30), 3, false);
+        assert_eq!(wide.local.y, wide.remote.y);
+        assert_eq!(wide.remote.x, wide.local.right());
+    }
+
+    #[test]
+    fn portrait_file_screen_stacks_local_over_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        open_files(&mut app);
+        let screen = draw(&mut app, 44, 40);
+
+        let (local_row, local_col) = find(&screen, " Local ").expect("local title");
+        let (remote_row, remote_col) = find(&screen, " Remote ").expect("remote title");
+        assert!(remote_row > local_row, "{}", screen.join("\n"));
+        assert_eq!((local_col, remote_col), (1, 1), "{}", screen.join("\n"));
+        for needle in ["Cargo.toml", "report.csv", "nightly", "q back/quit"] {
+            assert!(
+                find(&screen, needle).is_some(),
+                "{needle} missing:\n{}",
+                screen.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn wide_file_screen_keeps_panes_side_by_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        open_files(&mut app);
+        let screen = draw(&mut app, 120, 30);
+
+        let (local_row, _) = find(&screen, " Local ").expect("local title");
+        let (remote_row, remote_col) = find(&screen, " Remote ").expect("remote title");
+        assert_eq!(local_row, remote_row);
+        assert_eq!(remote_col, 61);
+        assert_eq!(
+            screen[27].trim_end(),
+            "Enter open/copy  Tab switch  Space/m select  a/^A all  . hidden  s sort  r refresh"
+        );
+    }
+
+    #[test]
+    fn portrait_host_screen_puts_details_below_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        let screen = draw(&mut app, 44, 40);
+
+        let (list_row, _) = find(&screen, "SSH Hosts").expect("host list");
+        let (details_row, details_col) = find(&screen, " Host Details ").expect("details");
+        assert!(details_row > list_row, "{}", screen.join("\n"));
+        assert_eq!(details_col, 1);
+        assert!(find(&screen, "q quit").is_some(), "{}", screen.join("\n"));
+    }
+
+    #[test]
+    fn narrow_password_prompt_wraps_instead_of_cutting_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.password_prompt = Some(PasswordPrompt {
+            host: "alpha".to_string(),
+            input: String::new(),
+            return_to: Screen::Hosts,
+            open_after_save: true,
+        });
+        app.screen = Screen::PasswordPrompt;
+        let screen = draw(&mut app, 44, 30);
+
+        for needle in ["use key/agent.", "empty Enter use key/agent"] {
+            assert!(
+                find(&screen, needle).is_some(),
+                "{needle} missing:\n{}",
+                screen.join("\n")
+            );
+        }
+    }
 }

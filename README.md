@@ -78,6 +78,8 @@ File transfer:
 
 - Requires `ssh` in `PATH`. Listings, file operations and transfers speak SFTP
   directly over `ssh -s sftp`, reusing one connection per host.
+- Tall or narrow terminals (a phone held upright, a rotated monitor, a vertical
+  split) stack the local pane above the remote one, and key hints wrap to fit.
 
 ## Development
 
