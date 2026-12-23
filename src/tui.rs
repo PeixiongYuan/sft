@@ -37,6 +37,11 @@ pub fn run(mut app: App) -> Result<()> {
             && let Event::Key(key) = event::read()?
         {
             app.handle_key(key, tx.clone())?;
+            if let Some(text) = app.clipboard_request.take()
+                && let Err(err) = crate::clipboard::copy(&text)
+            {
+                app.message = Some(format!("copy failed: {err}"));
+            }
         }
     }
 

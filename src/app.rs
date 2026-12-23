@@ -519,6 +519,10 @@ pub struct App {
     pub show_hidden: bool,
     pub message: Option<String>,
     pub should_quit: bool,
+    /// Text for the terminal loop to put on the clipboard.
+    pub clipboard_request: Option<String>,
+    /// `c` was pressed on the file screen; a second `c` copies the path.
+    copy_pending: bool,
     direct_host: bool,
     next_transfer_job_id: u64,
     active_transfer_job_id: Option<u64>,
@@ -563,6 +567,8 @@ impl App {
             show_hidden,
             message: None,
             should_quit: false,
+            clipboard_request: None,
+            copy_pending: false,
             direct_host: initial_host.is_some(),
             next_transfer_job_id: 1,
             active_transfer_job_id: None,
@@ -586,6 +592,15 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, tx: Sender<AppEvent>) -> Result<()> {
+        if std::mem::take(&mut self.copy_pending) && self.screen == Screen::Files {
+            // Like yazi, any other key only cancels the sequence.
+            self.message = None;
+            if is_plain_c(key) {
+                self.copy_paths();
+            }
+            return Ok(());
+        }
+
         match self.screen {
             Screen::Hosts => self.handle_hosts_key(key, tx),
             Screen::Files => self.handle_files_key(key, tx),
@@ -892,6 +907,10 @@ impl App {
             KeyCode::Char('b') => self.toggle_current_path_bookmark(),
             KeyCode::Char('B') | KeyCode::Char('o') => self.start_path_list(),
             KeyCode::Char('t') => self.start_transfer_jobs(),
+            _ if is_plain_c(key) => {
+                self.copy_pending = true;
+                self.message = Some("c: press c again to copy path".to_string());
+            }
             _ => {}
         }
 
@@ -2067,6 +2086,18 @@ impl App {
         });
     }
 
+    fn copy_paths(&mut self) {
+        let Some(paths) = self.file.as_ref().and_then(paths_to_copy) else {
+            self.message = Some("no file to copy the path of".to_string());
+            return;
+        };
+        self.message = Some(match paths.as_slice() {
+            [path] => format!("copied {path}"),
+            _ => format!("copied {} paths", paths.len()),
+        });
+        self.clipboard_request = Some(paths.join("\n"));
+    }
+
     fn activate_file(&mut self, tx: Sender<AppEvent>) {
         let Some(file) = self.file.as_mut() else {
             return;
@@ -2309,7 +2340,31 @@ fn copy_plan_from_selection(file: &FileSession) -> Option<CopyPlan> {
     })
 }
 
-fn delete_plan_from_selection_or_current(file: &FileSession) -> Option<DeletePlan> {
+fn is_plain_c(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('c') && key.modifiers.is_empty()
+}
+
+/// Absolute paths of the selected entries, or of the current one.
+fn paths_to_copy(file: &FileSession) -> Option<Vec<String>> {
+    if file.active == Pane::Remote && (file.remote_loading || file.remote_error.is_some()) {
+        return None;
+    }
+    let names = selected_or_current_names(file)?;
+    // Rebuilding from components drops the `.` that the default `--local .` leaves.
+    let local_base = file.local_path.components().collect::<PathBuf>();
+    Some(
+        names
+            .iter()
+            .map(|name| match file.active {
+                Pane::Local => local_base.join(name).display().to_string(),
+                Pane::Remote => browser::join_remote_path(&file.remote_path, name),
+            })
+            .collect(),
+    )
+}
+
+/// Names of the selected entries in the active pane, or of the current one.
+fn selected_or_current_names(file: &FileSession) -> Option<Vec<String>> {
     let (selected, all_entries, filter) = match file.active {
         Pane::Local => (
             &file.local_selected,
@@ -2323,17 +2378,25 @@ fn delete_plan_from_selection_or_current(file: &FileSession) -> Option<DeletePla
         ),
     };
 
-    let names = if selected.is_empty() {
+    if selected.is_empty() {
         let idx = file.selected_index();
         if idx == 0 {
             return None;
         }
         let entries = browser::filter_entries(all_entries, filter);
-        vec![entries.get(idx - 1)?.name.clone()]
+        Some(vec![entries.get(idx - 1)?.name.clone()])
     } else {
         let mut names = selected.iter().cloned().collect::<Vec<_>>();
         names.sort();
-        names
+        Some(names)
+    }
+}
+
+fn delete_plan_from_selection_or_current(file: &FileSession) -> Option<DeletePlan> {
+    let names = selected_or_current_names(file)?;
+    let all_entries = match file.active {
+        Pane::Local => &file.local_entries,
+        Pane::Remote => &file.remote_entries,
     };
     // Deleting a link only unlinks it, so links to directories are not
     // recursive deletes.
@@ -2784,6 +2847,108 @@ mod tests {
 
         let local = complete_local_path(dir.path(), "One").expect("local completion");
         assert_eq!(local.replacement, Some("OneDrive/".to_string()));
+    }
+
+    /// An app on the file screen, with `a b.txt` and `c.txt` in both panes.
+    fn file_app(dir: &Path) -> App {
+        let config = dir.join("config");
+        std::fs::write(&config, "Host alpha\n").unwrap();
+        let local = dir.join("files");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::write(local.join("a b.txt"), "").unwrap();
+        std::fs::write(local.join("c.txt"), "").unwrap();
+
+        let mut app = App::new(config, None, local.clone(), None, false).unwrap();
+        let connection = Connection {
+            host: "alpha".to_string(),
+            config_path: None,
+            password: None,
+        };
+        let mut file = FileSession::new(
+            connection,
+            local.join("."),
+            "/srv/data".to_string(),
+            "/home/me".to_string(),
+            false,
+        )
+        .unwrap();
+        file.remote_entries = file.local_entries.clone();
+        file.remote_loading = false;
+        app.file = Some(file);
+        app.screen = Screen::Files;
+        app
+    }
+
+    fn press(app: &mut App, keys: &[KeyCode]) {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        for code in keys {
+            app.handle_key(KeyEvent::new(*code, KeyModifiers::NONE), tx.clone())
+                .unwrap();
+        }
+    }
+
+    const C: KeyCode = KeyCode::Char('c');
+
+    #[test]
+    fn cc_copies_the_current_path_of_the_active_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_app(dir.path());
+
+        press(&mut app, &[KeyCode::Down, C]);
+        assert_eq!(app.clipboard_request, None);
+        press(&mut app, &[C]);
+        let local = dir.path().join("files/a b.txt").display().to_string();
+        assert_eq!(app.clipboard_request.take(), Some(local.clone()));
+        assert_eq!(app.message, Some(format!("copied {local}")));
+
+        press(
+            &mut app,
+            &[KeyCode::Tab, KeyCode::Down, KeyCode::Down, C, C],
+        );
+        assert_eq!(
+            app.clipboard_request.as_deref(),
+            Some("/srv/data/c.txt"),
+            "remote pane"
+        );
+    }
+
+    #[test]
+    fn cc_copies_every_selected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_app(dir.path());
+
+        press(&mut app, &[KeyCode::Tab, KeyCode::Char('a'), C, C]);
+
+        assert_eq!(
+            app.clipboard_request.as_deref(),
+            Some("/srv/data/a b.txt\n/srv/data/c.txt")
+        );
+        assert_eq!(app.message.as_deref(), Some("copied 2 paths"));
+    }
+
+    #[test]
+    fn another_key_only_cancels_cc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_app(dir.path());
+
+        press(&mut app, &[KeyCode::Down, C, KeyCode::Esc]);
+        assert_eq!(app.screen, Screen::Files);
+        assert_eq!(app.message, None);
+        press(&mut app, &[C]);
+        assert_eq!(app.clipboard_request, None, "the sequence starts over");
+    }
+
+    #[test]
+    fn cc_needs_a_file_under_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_app(dir.path());
+
+        press(&mut app, &[C, C]);
+        assert_eq!(app.clipboard_request, None, "on ../");
+
+        app.file.as_mut().unwrap().remote_loading = true;
+        press(&mut app, &[KeyCode::Tab, KeyCode::Down, C, C]);
+        assert_eq!(app.clipboard_request, None, "stale remote listing");
     }
 
     #[test]

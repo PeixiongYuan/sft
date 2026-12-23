@@ -67,6 +67,7 @@ File transfer:
 | `f` | Search/filter the active pane as you type |
 | `n` | Create a directory in the active pane |
 | `e` | Rename the selected item |
+| `c` `c` | Copy the path of the selected items or the current item to the clipboard |
 | `x`, `D` | Delete selected items or the current item after confirmation |
 | `b` | Bookmark or unbookmark the active path |
 | `B`, `o` | Open bookmarked/recent paths for the active pane |
@@ -80,6 +81,8 @@ File transfer:
   directly over `ssh -s sftp`, reusing one connection per host.
 - Tall or narrow terminals (a phone held upright, a rotated monitor, a vertical
   split) stack the local pane above the remote one, and key hints wrap to fit.
+- Copying paths uses the terminal's OSC 52 support, which also works over SSH,
+  plus `pbcopy`, `wl-copy`, `xclip` or `xsel` when available.
 
 ## Development
 

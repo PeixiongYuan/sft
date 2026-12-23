@@ -1,6 +1,7 @@
 mod app;
 mod askpass;
 mod browser;
+mod clipboard;
 mod history;
 mod path_store;
 mod remote;

@@ -61,6 +61,7 @@ const FILE_HINT_ROWS: [&[(&str, &str)]; 2] = [
         (".", "hidden"),
         ("s", "sort"),
         ("r", "refresh"),
+        ("cc", "copy path"),
     ],
     &[
         ("g", "goto"),
@@ -88,6 +89,7 @@ const STACKED_FILE_HINTS: &[(&str, &str)] = &[
     ("x", "delete"),
     ("t", "jobs"),
     ("q", "back/quit"),
+    ("cc", "copy path"),
     ("r", "refresh"),
     ("s", "sort"),
     (".", "hidden"),
@@ -1841,7 +1843,7 @@ mod tests {
         assert_eq!(remote_col, 61);
         assert_eq!(
             screen[27].trim_end(),
-            "Enter open/copy  Tab switch  Space/m select  a/^A all  . hidden  s sort  r refresh"
+            "Enter open/copy  Tab switch  Space/m select  a/^A all  . hidden  s sort  r refresh  cc copy path"
         );
     }
 

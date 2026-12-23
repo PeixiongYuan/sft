@@ -13,7 +13,7 @@ rust-version = "1.95"
 anyhow = "1"
 bytes = "1.12.1"
 clap = { version = "4", features = ["derive"] }
-crossterm = "0.29"
+crossterm = { version = "0.29", features = ["osc52"] }
 dirs = "6"
 futures-core = "0.3.34"
 openssh-sftp-client = "0.15.8"
